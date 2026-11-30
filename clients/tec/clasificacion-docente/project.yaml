@@ -1,8 +1,9 @@
 # Clasificación Docente (TEC). Las contraseñas no van acá: se leen del archivo
 # `secrets` (relativo a la raíz del repo) con la clave armada por `passwordKey`.
 name: Clasificación Docente
-secrets: ../TEC/.env
+secrets: [../TEC/clasificacion-docente/.env, ../TEC/.env]  # usuarios de QA; CF_CSERRANO_PASSWORD (SAP ID)
 passwordKey: CD_PWD_{nomina}
+locale: es-MX
 
 environments:
   qa:
@@ -21,6 +22,8 @@ apps:
   visitantes: Visitantes-display
   administradores: Administradores-display
   reglamentos: Reglamentos-display
+  matrizarticulos: matrizarticulos-display
+  comisionesvi: comisionesvi-display
 
 # Diálogos que se cierran al abrir cada app.
 dismiss:
@@ -42,6 +45,8 @@ users:
   - { nomina: L00000021, role: subcomite, tipo: posgrado }
   - { nomina: L03141968, role: evaluador, tipo: posgrado }
   - { nomina: L03121606, role: evaluador, tipo: posgrado }
+  # Sin registro en Perfil Único (CA02 de HU 2): entra por SAP ID con la cuenta de BlueBoot.
+  - { nomina: cserrano@blueboot.com, role: sinperfilunico, login: sap-id, passwordKey: CF_CSERRANO_PASSWORD, account: P2003788481 }
 
 # Apps que debe mostrar el launchpad por rol (verificado en QA 2026-11-09).
 launchpad:
