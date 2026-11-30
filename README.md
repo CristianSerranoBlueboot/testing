@@ -29,7 +29,7 @@ Ejemplo: `pnpm e2e tec/clasificacion-docente --role postulante --app postulacion
 ## Secretos
 
 Las contraseñas no están en el repo. `project.yaml` indica el archivo (`secrets`,
-relativo a la raíz del repo; para TEC, `../TEC/.env`) y la clave (`passwordKey`,
+relativo a la raíz del repo; para TEC, `../TEC/clasificacion-docente/.env` y `../TEC/.env`; puede ser una lista) y la clave (`passwordKey`,
 p. ej. `CD_PWD_{nomina}`).
 
 browserless: `BROWSERLESS_TOKEN` del entorno; si falta, se lee del Secret
