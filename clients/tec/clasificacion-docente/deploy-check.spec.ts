@@ -8,7 +8,7 @@ const checks: Record<string, { app: string; ns: string; files: Record<string, st
     ns: 'postulaciones',
     files: {
       'controller/PortafolioEvidenciaDialog.js': 'PortafolioEvidenciaDialog',
-      'utils/utils.js': 'esPortafolioHabilitado',
+      'services/PortafolioService.js': 'portafolio_listar',
       'i18n/i18n.properties': 'portafolioEvidenciaTitulo',
     },
   },
@@ -33,12 +33,7 @@ for (const [name, c] of Object.entries(checks)) {
       }
       return out;
     }, c);
-    // El flag del portafolio depende del hostname que ve la app (corre dentro de un iframe).
-    const entorno = await frame.evaluate(() => ({
-      host: location.hostname,
-      portafolio: String((window as any).sap.ui.require('postulaciones/utils/utils')?.esPortafolioHabilitado?.()),
-    }));
-    console.log(name, JSON.stringify(results), JSON.stringify(entorno));
+    console.log(name, JSON.stringify(results));
     expect(Object.values(results).every(v => v === 'ok'), JSON.stringify(results)).toBe(true);
   });
 }
