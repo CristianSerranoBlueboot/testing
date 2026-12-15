@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test, expect } from '../../../lib/fixtures';
+import { test, expect, connect, openAppIn } from '../../../lib/fixtures';
+import { loggedPage } from '../../../lib/auth';
+import { load } from '../../../lib/config';
 import type { Frame, Page, Response } from 'playwright';
 import { abrirPostulacion } from './lib/postulacion';
 
@@ -212,4 +214,226 @@ test('portafolio: la evidencia dada de baja sigue en la postulación con el mens
   await abrirEvidencias(frame, nombre);
   await frame.locator('a:visible, .sapMLnk:visible', { hasText: nombre }).first().click();
   await expect(frame.getByText('El documento ya no se encuentra vigente para su consulta.')).toBeVisible({ timeout: 60_000 });
+});
+
+
+// ---------------------------------------------------------------------------------------------
+// Admin on someone else's application (QA incidents of 14/12, fixed in 1.8.25-QA): the admin
+// enters through «Postulaciones (Admin)», switches to the applicant role and uses the owner's
+// portfolio, never his own. Writes one document in the owner's portfolio and removes it at the
+// end; if a test fails, afterAll does the cleanup.
+const ADMIN = 'L01472357';
+const OWNER_NOMINA = NOMINA.slice(1); // the model keeps the nomina without the leading «L»
+// Documents in the admin's own QA portfolio: they must never show up in the owner's.
+const ADMIN_OWN_DOCS = ['Proyecto Style Haven.docx', 'HU pendientes.docx', 'Plantilla carga masiva representantes.xlsx'];
+const adminDoc = `${process.env.E2E_HU4_ADMIN_BASE || `e2e-hu4-admin-${Date.now()}`}.pdf`;
+const adminState = { uploaded: false, removedFromItem: false, deactivated: false, docId: 0, adminSeenIds: [] as number[] };
+
+type PortfolioDoc = { id: number; nombre: string; usos: number };
+
+function requestData(r: Response) {
+  try { return JSON.parse(r.request().postData() || '{}').data ?? {}; } catch { return {}; }
+}
+
+/** The browserless context ignores the viewport of newContext: set it through CDP. */
+async function setViewport(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+}
+
+/**
+ * Closes the QA data error dialogs («representante con id 144»): after the role switch they can
+ * be stacked, so the top one (last) goes first.
+ */
+async function closeErrorDialogs(frame: Frame) {
+  const close = frame.locator('.sapMDialog:visible').getByRole('button', { name: 'Cerrar', exact: true });
+  for (let i = 0; i < 4; i++) {
+    const visible = await close.last().waitFor({ state: 'visible', timeout: i ? 3_000 : 10_000 }).then(() => true, () => false);
+    if (!visible) return;
+    await close.last().click({ timeout: 10_000 });
+    await frame.page().waitForTimeout(500);
+  }
+}
+
+/** Opens the application as admin («?modo=admin»), switched to the applicant role. */
+async function openAsAdmin(page: Page, openApp: Parameters<typeof abrirPostulacion>[1]) {
+  await setViewport(page);
+  const frame = await abrirPostulacion(page, openApp, POSTULACION, { admin: true, role: 'postulante' });
+  await closeErrorDialogs(frame);
+  const model = await frame.evaluate(() => {
+    const m = (window as any).sap.ui.getCore().getModel();
+    return { role: m.getProperty('/user/role'), override: m.getProperty('/override'), owner: m.getProperty('/userPostulacion/nomina') };
+  });
+  expect(model).toEqual({ role: 'postulante', override: true, owner: OWNER_NOMINA });
+  return frame;
+}
+
+/** Expands the evidence panels whose list holds the document and removes it from the item (X). */
+async function removeFromItem(frame: Frame, name: string) {
+  await frame.getByText(/^Formación&Docencia \(/).first().click({ timeout: 30_000 });
+  await frame.page().waitForTimeout(1500);
+  const lists = await frame.evaluate(n => {
+    const reg = (window as any).sap.ui.core.Element.registry;
+    const found = reg.filter((el: any) => el.isA?.('sap.m.List') && el.getItems().some((i: any) => i.getBindingContext()?.getObject()?.nombre === n));
+    for (const l of found) {
+      let p = l.getParent();
+      while (p && !p.isA('sap.m.Panel')) p = p.getParent();
+      p?.setExpanded(true);
+    }
+    return found.length;
+  }, name);
+  if (!lists) return false;
+  const item = frame.locator('li.sapMLIB:visible', { hasText: name });
+  await item.first().waitFor({ timeout: 15_000 });
+  await item.first().locator('.sapMLIBImgDel, button').last().click();
+  await confirmar(frame, ['OK', 'Aceptar']);
+  const removed = frame.page().waitForResponse(r => esCap(r, 'documentos_eliminar'), { timeout: 90_000 });
+  await frame.getByRole('button', { name: 'Guardar' }).last().click();
+  await confirmar(frame, ['Aceptar', 'Sí', 'Guardar', 'OK']);
+  const r = await removed;
+  console.log('documentos_eliminar', r.status(), JSON.stringify(await capJson(r)).slice(0, 200));
+  expect(r.status()).toBe(200);
+  expect(requestData(r).postulacionId).toBe(POSTULACION);
+  return true;
+}
+
+/** In the open portfolio explorer, deactivates every document named `name`. Returns how many. */
+async function deactivate(frame: Frame, name: string) {
+  await buscar(frame, name);
+  await fila(frame, name).first().waitFor({ timeout: 30_000 }).catch(() => {});
+  const count = await fila(frame, name).count();
+  for (let i = 0; i < count; i++) {
+    const baja = esperarCap(frame.page(), 'portafolio_baja');
+    await fila(frame, name).first().locator('button[title="Dar de baja"]').click();
+    await confirmar(frame, ['OK', 'Aceptar', 'Sí']);
+    const r = await baja;
+    console.log('portafolio_baja', r.status(), JSON.stringify(await capJson(r)).slice(0, 200));
+    expect(r.status()).toBe(200);
+    await expect(fila(frame, name)).toHaveCount(count - i - 1, { timeout: 30_000 });
+  }
+  return count;
+}
+
+test('admin portfolio: lists the owner\'s documents, uploads one and saves it in the file @hu4 @postulaciones @admin', async ({ asUser, openApp }) => {
+  console.log('admin document:', adminDoc);
+  const page = await asUser(ADMIN);
+  const frame = await openAsAdmin(page, openApp);
+
+  // 1. The list goes with the application id and shows the owner's portfolio, not the admin's.
+  const listar = esperarCap(page, 'portafolio_listar');
+  await abrirPortafolio(frame);
+  const rList = await listar;
+  expect(rList.status()).toBe(200);
+  expect(requestData(rList).postulacionId).toBe(POSTULACION);
+  const docs: PortfolioDoc[] = (await capJson(rList))?.documentos ?? [];
+  console.log('portafolio_listar (admin):', docs.map(d => d.nombre));
+  adminState.adminSeenIds = docs.map(d => d.id);
+  for (const own of ADMIN_OWN_DOCS) {
+    expect(docs.map(d => d.nombre)).not.toContain(own);
+    await expect(fila(frame, own)).toHaveCount(0);
+  }
+
+  // 2. Uploads a PDF in «Docencia», selects it and saves: one relation, no «document not found».
+  await frame.getByRole('button', { name: 'Cargar documento' }).click();
+  const popup = frame.locator('.portafolioCarga');
+  await popup.waitFor({ timeout: 30_000 });
+  await popup.locator('.portafolioCargaCarpetas').getByText('Docencia', { exact: true }).first().click();
+  await popup.locator('input[type=file]').setInputFiles([{ name: adminDoc, mimeType: 'application/pdf', buffer: PDF }]);
+  await expect(popup.locator('.portafolioCargaArchivos li')).toHaveCount(1, { timeout: 15_000 });
+  const carga = esperarCap(page, 'portafolio_cargar');
+  adminState.uploaded = true;
+  await frame.getByRole('button', { name: 'Subir', exact: true }).click();
+  const rCarga = await carga;
+  const carga_ = await capJson(rCarga);
+  console.log('portafolio_cargar', rCarga.status(), JSON.stringify(carga_).slice(0, 200));
+  expect(rCarga.status()).toBe(200);
+  expect(requestData(rCarga).postulacionId).toBe(POSTULACION);
+  adminState.docId = carga_?.id;
+  await expect(popup).toHaveCount(0, { timeout: 30_000 });
+
+  await buscar(frame, adminDoc);
+  await expect(fila(frame, adminDoc)).toHaveCount(1, { timeout: 60_000 });
+  await fila(frame, adminDoc).locator('.sapMCb').first().click();
+  await frame.getByRole('button', { name: 'Seleccionar para la postulación (1)' }).click();
+  await expect(frame.locator('.portafolioExplorador')).toHaveCount(0, { timeout: 30_000 });
+
+  const usar = esperarCap(page, 'portafolio_usar');
+  await frame.getByRole('button', { name: 'Guardar' }).last().click();
+  await confirmar(frame, ['Aceptar', 'Sí', 'Guardar', 'OK']);
+  const rUsar = await usar;
+  const usar_ = await capJson(rUsar);
+  console.log('portafolio_usar', rUsar.status(), JSON.stringify(usar_).slice(0, 200));
+  expect(rUsar.status()).toBe(200);
+  expect(requestData(rUsar)).toMatchObject({ postulacionId: POSTULACION, documentos: [adminState.docId] });
+  expect(usar_).toMatchObject({ result: true, agregados: 1 });
+  await page.waitForTimeout(4000);
+  await expect(frame.getByText(/No se encuentra el documento/).filter({ visible: true })).toHaveCount(0);
+});
+
+test('admin portfolio: the owner sees the document in his portfolio with one use @hu4 @postulaciones @admin', async ({ asUser, openApp }) => {
+  expect(adminState.docId, 'the upload test did not run').toBeTruthy();
+  const page = await asUser(NOMINA);
+  await setViewport(page);
+  const frame = await abrir(page, openApp);
+  const listar = esperarCap(page, 'portafolio_listar');
+  await abrirPortafolio(frame);
+  const rList = await listar;
+  expect(rList.status()).toBe(200);
+  const docs: PortfolioDoc[] = (await capJson(rList))?.documentos ?? [];
+  console.log('portafolio_listar (owner):', docs.map(d => `${d.nombre} (${d.usos})`));
+  expect(docs.find(d => d.id === adminState.docId)).toMatchObject({ nombre: adminDoc, usos: 1 });
+  // What the admin saw is the owner's portfolio.
+  expect(docs.map(d => d.id).sort()).toEqual([...adminState.adminSeenIds, adminState.docId].sort());
+  await buscar(frame, adminDoc);
+  await expect(fila(frame, adminDoc)).toContainText('Ya seleccionado', { timeout: 60_000 });
+});
+
+test('admin portfolio: removes the document from the item and saves as admin @hu4 @postulaciones @admin', async ({ asUser, openApp }) => {
+  expect(adminState.uploaded, 'the upload test did not run').toBe(true);
+  const page = await asUser(ADMIN);
+  const frame = await openAsAdmin(page, openApp);
+  expect(await removeFromItem(frame, adminDoc)).toBe(true);
+  adminState.removedFromItem = true;
+});
+
+test('admin portfolio: deactivates the document and the owner\'s portfolio no longer has it @hu4 @postulaciones @admin', async ({ asUser, openApp }) => {
+  expect(adminState.uploaded, 'the upload test did not run').toBe(true);
+  const page = await asUser(ADMIN);
+  const frame = await openAsAdmin(page, openApp);
+  await abrirPortafolio(frame);
+  expect(await deactivate(frame, adminDoc)).toBe(1);
+  adminState.deactivated = true;
+
+  // The owner's own session: the document is gone from his portfolio.
+  const owner = await asUser(NOMINA);
+  await setViewport(owner);
+  const ownerFrame = await abrir(owner, openApp);
+  const listar = esperarCap(owner, 'portafolio_listar');
+  await abrirPortafolio(ownerFrame);
+  const docs: PortfolioDoc[] = (await capJson(await listar))?.documentos ?? [];
+  expect(docs.map(d => d.nombre)).not.toContain(adminDoc);
+});
+
+// Cleanup when a test above failed: removes the relation and deactivates the document as admin.
+test.afterAll(async ({}, testInfo) => {
+  if (!adminState.uploaded || (adminState.removedFromItem && adminState.deactivated)) return;
+  testInfo.setTimeout(4 * 60 * 1000);
+  console.log('cleanup of', adminDoc, JSON.stringify(adminState));
+  const browser = await connect();
+  try {
+    const admin = load().project.users.find(u => u.nomina === ADMIN)!;
+    const page = await loggedPage(browser, admin);
+    let frame = await openAsAdmin(page, openAppIn);
+    if (!adminState.removedFromItem) {
+      const removed = await removeFromItem(frame, adminDoc).catch(e => { console.log('cleanup: remove failed', e.message); return false; });
+      console.log('cleanup: removed from item:', removed);
+      frame = await openAsAdmin(page, openAppIn);
+    }
+    if (!adminState.deactivated) {
+      await abrirPortafolio(frame);
+      console.log('cleanup: deactivated:', await deactivate(frame, adminDoc));
+    }
+  } finally {
+    await browser.close().catch(() => {});
+  }
 });
